@@ -371,56 +371,81 @@ function resolveHref(baseFile, rel) {
 }
 
 // ── AUTH ──
+// The JWT is stamped with the current time, and Google rejects it if the device clock is off by
+// more than a few minutes (common on an old iPad, e.g. after a daylight-saving change). So we keep
+// an offset to Google's clock, learnt from the Date header of its own responses.
 var tokenWaiters = [], tokenPending = false;
-function flushTokenWaiters() { var w = tokenWaiters; tokenWaiters = []; for (var i = 0; i < w.length; i++) w[i](); }
+var clockOffset = parseInt(lsGet('reader_clock_offset'), 10) || 0;     // ms to add to Date.now()
 
-function fetchServiceToken(callback) {
+function noteServerDate(h) {
+    var t = h ? Date.parse(h) : NaN;
+    if (isNaN(t)) return false;
+    var off = t - Date.now();
+    var changed = Math.abs(off - clockOffset) > 60000;
+    if (changed) diagLog("Auth: device clock is off by " + Math.round(off / 60000) + " min; using Google's time.", "orange");
+    clockOffset = off;
+    lsSet('reader_clock_offset', String(off));
+    return changed;
+}
+
+function fetchServiceToken(callback, errback) {
     if (accessToken && Date.now() < tokenExpiry - (5 * 60 * 1000)) { if (callback) callback(); return; }
-    if (!SERVICE_ACCOUNT_EMAIL || SERVICE_ACCOUNT_EMAIL.indexOf('YOUR_') !== -1) { alert("Please configure Service Account credentials in the HTML file."); return; }
-    if (typeof KJUR === 'undefined') { diagLog("JWT Error: Library failed to load.", "red"); alert("Cryptography library (jsrsasign) failed to load."); return; }
+    var bail = function(msg) { diagLog(msg, "red"); if (errback) errback(msg); };
+    if (!SERVICE_ACCOUNT_EMAIL || SERVICE_ACCOUNT_EMAIL.indexOf('YOUR_') !== -1) { bail("Login: no service account configured."); return; }
+    if (typeof KJUR === 'undefined') { bail("Login: crypto library (jsrsasign) did not load. Check the connection and reload."); return; }
 
     // many callers (covers, chapters...) can ask at once: share one token exchange
-    if (callback) tokenWaiters.push(callback);
+    tokenWaiters.push({ ok: callback, err: errback });
     if (tokenPending) return;
     tokenPending = true;
-    var fail = function() { tokenPending = false; tokenWaiters = []; };
 
-    try {
-        var cleanKey = SERVICE_ACCOUNT_PRIVATE_KEY.replace(/\\n/g, '\n').replace(/\r/g, '');
-        var prk = KEYUTIL.getKey(cleanKey);
-        diagLog("Auth: Key Ready. Signing...");
-
-        var now = Math.floor(Date.now() / 1000) - 10;
-        var exp = now + 3600;
-        var sHeader = '{"alg":"RS256","typ":"JWT"}';
-        var sPayload = '{"iss":"' + SERVICE_ACCOUNT_EMAIL + '","scope":"https://www.googleapis.com/auth/drive","aud":"https://oauth2.googleapis.com/token","exp":' + exp + ',"iat":' + now + '}';
-        var jwt = KJUR.jws.JWS.sign("RS256", sHeader, sPayload, prk);
+    var finish = function(msg) {
+        tokenPending = false;
+        var w = tokenWaiters; tokenWaiters = [];
+        for (var i = 0; i < w.length; i++) {
+            if (msg) { if (w[i].err) w[i].err(msg); }
+            else if (w[i].ok) w[i].ok();
+        }
+    };
+    var attempt = function(isRetry) {
+        var jwt;
+        try {
+            var prk = KEYUTIL.getKey(SERVICE_ACCOUNT_PRIVATE_KEY.replace(/\n/g, '\n').replace(/\r/g, ''));
+            var now = Math.floor((Date.now() + clockOffset) / 1000) - 30;
+            var sHeader = '{"alg":"RS256","typ":"JWT"}';
+            var sPayload = '{"iss":"' + SERVICE_ACCOUNT_EMAIL + '","scope":"https://www.googleapis.com/auth/drive","aud":"https://oauth2.googleapis.com/token","exp":' + (now + 3600) + ',"iat":' + now + '}';
+            jwt = KJUR.jws.JWS.sign("RS256", sHeader, sPayload, prk);
+        } catch (err) { diagLog("JWT Build Error: " + err, "red"); finish("login failed (could not sign: " + err + ")"); return; }
         diagLog("Auth: JWT Built. Exchanging...");
 
+        var clockMoved = false;
         xhr({
             url: 'https://oauth2.googleapis.com/token',
             method: 'POST',
             body: 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=' + jwt,
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             json: true,
+            timeout: 30000,
+            onDate: function(h) { clockMoved = noteServerDate(h); },
             success: function(res) {
                 if (res.access_token) {
                     diagLog("Auth: SUCCESS! Token Received.", "lime");
                     accessToken = res.access_token;
                     tokenExpiry = Date.now() + (res.expires_in * 1000);
-                    tokenPending = false;
-                    flushTokenWaiters();
-                } else {
-                    diagLog("Auth: FAILED. " + (res.error_description || res.error), "red");
-                    fail();
-                }
+                    finish(null);
+                } else finish("login failed (" + (res.error_description || res.error || 'no token') + ")");
             },
-            error: function(status) { diagLog("Auth: Connection Error " + status, "red"); fail(); }
+            error: function(status, body) {
+                var desc = '';
+                try { var j = JSON.parse(body); desc = j.error_description || j.error || ''; } catch(e) {}
+                // bad timestamps and we just learnt the real time: sign again with the corrected clock
+                if (!isRetry && clockMoved) { diagLog("Auth: retrying with corrected clock...", "orange"); attempt(true); return; }
+                diagLog("Auth: FAILED " + status + " " + desc, "red");
+                finish(status === 0 ? "no connection to Google" : "login failed (" + status + (desc ? ': ' + desc : '') + ")");
+            }
         });
-    } catch (err) {
-        diagLog("JWT Build Error: " + err, "red");
-        fail();
-    }
+    };
+    attempt(false);
 }
 
 // OAUTH FALLBACK (For Laptop)
@@ -541,7 +566,7 @@ function apiRequest(opt) {
             if (opt.error) opt.error(s, b);
         };
         xhr(o);
-    });
+    }, function(msg) { if (opt.error) opt.error(msg, ''); });
 }
 
 function xhr(opt) {
@@ -553,6 +578,7 @@ function xhr(opt) {
   if (opt.onprogress) x.onprogress = function(e) { opt.onprogress(e.loaded, e.lengthComputable ? e.total : 0); };
   x.onreadystatechange = function() {
     if (x.readyState !== 4) return;
+    if (opt.onDate) { try { opt.onDate(x.getResponseHeader('Date')); } catch(e) {} }
     if (x.status >= 200 && x.status < 300) {
       var res = x.response;
       try { if (opt.json && typeof res === 'string') res = JSON.parse(res); } catch(e) { if (opt.error) opt.error(x.status, 'bad json'); return; }
@@ -603,6 +629,10 @@ function unlockApp() {
     fetchServiceToken(function() {
         showApp();
         loadLibrary(true);
+    }, function(msg) {
+        document.getElementById('auth-loading').style.display = 'none';
+        document.getElementById('pin-container').style.display = 'block';
+        alert("Could not connect: " + msg);
     });
 }
 
@@ -943,7 +973,7 @@ function openBook(id, title, format) {
       }, function(s) {
           if (gen !== readerGen) return;
           diagLog("PDF Error: " + s, "red");
-          showStatus('Could not download PDF (' + s + '). <br><br><button class="ctrl-btn" onclick="openBook(\'' + id + '\',document.getElementById(\'reader-title\').textContent,\'pdf\')">Retry</button>');
+          showStatus('Could not download PDF (' + esc(s) + '). <br><br><button class="ctrl-btn" onclick="openBook(\'' + id + '\',document.getElementById(\'reader-title\').textContent,\'pdf\')">Retry</button>');
       }, onProg);
       return;
   }
@@ -1005,7 +1035,7 @@ function openBook(id, title, format) {
   }, function(s) {
       if (gen !== readerGen) return;
       diagLog("Reader Error: File Download Failed (" + s + ")", "red");
-      showStatus('Could not download book (' + s + ').<br><br><button class="ctrl-btn" onclick="openBook(\'' + id + '\',document.getElementById(\'reader-title\').textContent,\'epub\')">Retry</button>');
+      showStatus('Could not download book (' + esc(s) + ').<br><br><button class="ctrl-btn" onclick="openBook(\'' + id + '\',document.getElementById(\'reader-title\').textContent,\'epub\')">Retry</button>');
   }, onProg);
 }
 
