@@ -1778,7 +1778,7 @@ function sortedBooks(by) {
     var w = [], i;
     for (i = 0; i < allBooks.length; i++) {
         var b = allBooks[i];
-        w.push({ b: b, d: b.added || '', k: (by === 'author' ? b.author + '\u0001' + b.title : b.title + '\u0001' + b.author).toLowerCase() });
+        w.push({ b: b, d: b.added || '', k: (by === 'author' ? authorKey(b.author) + '\u0001' + b.title : b.title + '\u0001' + b.author).toLowerCase() });
     }
     if (by === 'added') {
         // Newest Drive upload first (ISO timestamps compare as text); undated books last; ties by title.
@@ -1793,6 +1793,22 @@ function sortedBooks(by) {
     for (i = 0; i < w.length; i++) out.push(w[i].b);
     sortCache[by] = out;
     return out;
+}
+// "Philip K. Dick" -> "Dick, Philip K." for sorting and the A-Z bar (first author only; keeps "de", "van", "le"... with the surname)
+var authorKeyCache = {};
+function authorKey(a) {
+    if (has(authorKeyCache, a)) return authorKeyCache[a];
+    var first = (a || '').split(' & ')[0].replace(/^\s+|\s+$/g, ''), key = first;
+    if (first && first !== 'Unknown' && first.indexOf(',') === -1) {
+        var w = first.replace(/,?\s+(Jr\.?|Sr\.?|II|III|IV|PhD|MD)$/i, '').split(/\s+/);
+        if (w.length > 1) {
+            var i = w.length - 1;
+            while (i > 1 && /^(de|da|di|du|del|della|der|den|van|von|le|la|st\.?|mac|bin|al|ibn)$/i.test(w[i - 1])) i--;
+            key = w.slice(i).join(' ') + ', ' + w.slice(0, i).join(' ');
+        }
+    }
+    if (first === 'Unknown') key = '\uffff';
+    return (authorKeyCache[a] = key);
 }
 function firstLetter(s) {
     var m = /[a-z0-9]/i.exec(s || '');
@@ -1840,7 +1856,7 @@ function setMeta(id, m) {
     for (i = 0; i < m.tags.length && t.length < 10; i++) if (t.indexOf(m.tags[i]) === -1) t.push(m.tags[i]);
     metaLite[id] = { t: t.join('|'), s: m.series || (old && old.s) || '', y: m.year || (old && old.y) || '' };
     idbPut('meta', id, { d: m.desc, p: m.pub, l: m.lang });
-    facetCache = null;
+    facetCache = null; hayCacheSrc = null;
 }
 
 var infoRunning = false;
@@ -2019,9 +2035,17 @@ function matchDrill(b) {
     for (var i = 0; i < ts.length; i++) if (ts[i].toLowerCase() === k) return true;
     return false;
 }
+// Forgiving match: "J.R.R Tolkien" = "j. r. r. tolkien", "Phillip" = "Philip" (dots, spacing, doubled letters ignored)
+function searchNorm(s) {
+    return ' ' + s.toLowerCase().replace(/[.'\u2019_,:;!?()\[\]"-]/g, ' ').replace(/\s+/g, ' ')
+        .replace(/\b([a-z]) (?=[a-z]\b)/g, '$1').replace(/([a-z])\1+/g, '$1') + ' ';
+}
+var hayCache = {}, hayCacheSrc = null;
 function searchHaystack(b) {
+    if (hayCacheSrc !== allBooks) { hayCache = {}; hayCacheSrc = allBooks; }
+    if (has(hayCache, b.id)) return hayCache[b.id];
     var m = has(metaLite, b.id) ? metaLite[b.id] : null;
-    return (b.title + ' ' + b.author + (m ? ' ' + m.t.replace(/\|/g, ' ') + ' ' + m.s : '')).toLowerCase();
+    return (hayCache[b.id] = searchNorm(b.title + ' ' + b.author + (m ? ' ' + m.t.replace(/\|/g, ' ') + ' ' + m.s : '')));
 }
 
 function applyFilters() {
@@ -2030,14 +2054,15 @@ function applyFilters() {
     var base;
     if (view === 'recent' && !drill) base = recentBooks();
     else base = sortedBooks(sortBy);
-    var f = [], words = q ? q.split(/\s+/) : [], i, j;
+    var nq = q ? searchNorm(q).replace(/^\s+|\s+$/g, '') : '';
+    var f = [], words = nq ? nq.split(' ') : [], i, j;
     for (i = 0; i < base.length; i++) {
         var b = base[i];
         if (activeFilter !== 'all' && b.format !== activeFilter) continue;
         if (view === 'favorites' && !drill && !isFav(b.id)) continue;
         if (drill && !matchDrill(b)) continue;
-        if (genre && view === 'library' && !hasTag(b.id, genre)) continue;
-        if (activeLetter && view === 'library' && firstLetter(sortBy === 'author' ? b.author : b.title) !== activeLetter) continue;
+        if (!words.length && genre && view === 'library' && !hasTag(b.id, genre)) continue;      // a typed search always covers the whole library
+        if (!words.length && activeLetter && view === 'library' && firstLetter(sortBy === 'author' ? authorKey(b.author) : b.title) !== activeLetter) continue;
         if (words.length) {
             var hay = searchHaystack(b), ok = true;
             for (j = 0; j < words.length; j++) if (hay.indexOf(words[j]) === -1) { ok = false; break; }
