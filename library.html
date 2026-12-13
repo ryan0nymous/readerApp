@@ -41,7 +41,9 @@
   /* ── READER ── */
   #reader-overlay { display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; width: 100%; height: 100%; background: #f5f0e8; z-index: 10000; overflow: hidden; }
   #epub-content-area { position: absolute; top: 50px; bottom: 0; left: 0; right: 0; overflow: hidden; background: #f5f0e8; }
-  #epub-container { position: absolute; top: 20px; bottom: 20px; left: 20px; width: 700px; -webkit-column-gap: 40px; column-gap: 40px; -webkit-column-fill: auto; column-fill: auto; color: #1a1610; font-family: 'PT Serif', Georgia, serif; font-size: 17px; line-height: 1.6; word-wrap: break-word; }
+  #epub-container { position: absolute; top: 20px; bottom: 30px; left: 20px; width: 700px; -webkit-column-gap: 40px; column-gap: 40px; -webkit-column-fill: auto; column-fill: auto; color: #1a1610; font-family: 'PT Serif', Georgia, serif; font-size: 17px; line-height: 1.6; word-wrap: break-word; }
+  #reader-foot { position: absolute; left: 0; right: 0; bottom: 0; height: 20px; line-height: 20px; padding: 0 20px; background: #ede8e0; border-top: 1px solid #d4cdc0; font-family: 'IBM Plex Mono', monospace; font-size: 10px; color: #8a8174; white-space: nowrap; overflow: hidden; pointer-events: none; }
+  #reader-foot span { float: right; }
   #epub-container img, #epub-container svg { height: auto; -webkit-column-break-inside: avoid; }
   #reader-status { display: none; position: absolute; top: 50px; left: 0; right: 0; bottom: 0; z-index: 5; text-align: center; padding: 20vh 2rem 0; color: #6b6358; font-family: 'IBM Plex Mono', monospace; font-size: 13px; line-height: 1.6; background: #f5f0e8; }
   
@@ -144,7 +146,7 @@ window.onerror = function(msg, url, line) {
   </div>
   <div id="letter-bar">
     <div id="letter-list"></div>
-    <select id="sort-sel" onchange="setSort(this.value)"><option value="title">Sort: Title</option><option value="author">Sort: Author</option></select>
+    <select id="sort-sel" onchange="setSort(this.value)"><option value="title">Sort: Title</option><option value="author">Sort: Author</option><option value="added">Sort: Recently added</option></select>
   </div>
   <div id="drill-bar">
     <button class="ctrl-btn" onclick="closeDrill()">← Back</button><span id="drill-title"></span>
@@ -218,7 +220,7 @@ window.onerror = function(msg, url, line) {
   </div>
   <div id="toc-panel" style="display:none; position:absolute; top:50px; left:0; width:300px; height:calc(100% - 50px); background:#fdfcf9; border-right:1px solid #c4bdb0; z-index:20000; overflow-y:auto; -webkit-overflow-scrolling:touch; box-shadow: 2px 0 5px rgba(0,0,0,0.1);"></div>
   <iframe id="pdf-frame" style="position: absolute; top: 50px; bottom: 0; left: 0; right: 0; width: 100%; height: calc(100% - 50px); border: none; display: none;"></iframe>
-  <div id="epub-content-area"><div id="epub-container" lang="en"></div></div>
+  <div id="epub-content-area"><div id="epub-container" lang="en"></div><div id="reader-foot"></div></div>
   <div id="reader-status"></div>
   <style id="dyn-style"></style>
   <style id="book-style"></style>
@@ -261,8 +263,11 @@ try {
 } catch(e) {}
 var FOLDER_NAME = 'CalibreLibrary';
 var APP_PIN = '1234';
-var LIBRARY_CACHE_KEY = 'reader_library_cache';
-var LIBRARY_TS_KEY = 'reader_library_cache_t';
+var LIBRARY_CACHE_KEY = 'reader_library_v2';     // v2: corrected titles from reader-index.json, per-book covers
+var LIBRARY_TS_KEY = 'reader_library_v2_t';
+try { localStorage.removeItem('reader_library_cache'); localStorage.removeItem('reader_library_cache_t'); } catch(e) {}
+var INDEX_NAME = 'reader-index.json';
+var COVERPACK_NAME = 'reader-covers.json';       // {c: {bookId: dataUrl}} for books without a cover.jpg of their own            // {b: {fileId: [title, author]}}, built from Calibre data
 var LIBRARY_MAX_AGE = 6 * 3600 * 1000;   // background-refresh the library list after 6h
 var BOOK_CACHE_MAX = 3;                  // downloaded books kept offline
 var BOOK_CACHE_MAX_BYTES = 30 * 1024 * 1024;
@@ -661,7 +666,7 @@ function loadLibrary(force) {
       var coverMap = {};
 
       var fetchBooks = function(pageToken) {
-          var url = 'https://www.googleapis.com/drive/v3/files?pageSize=1000&fields=nextPageToken,files(id,name,parents,thumbnailLink)&q=' + encodeURIComponent(qBooks);
+          var url = 'https://www.googleapis.com/drive/v3/files?pageSize=1000&fields=nextPageToken,files(id,name,parents,thumbnailLink,createdTime)&q=' + encodeURIComponent(qBooks);
           if (pageToken) url += '&pageToken=' + encodeURIComponent(pageToken);
           apiRequest({
             url: url,
@@ -713,13 +718,17 @@ function loadLibrary(force) {
       var finalizeMerge = function() {
             if (allBooksFound.length < 5) { startDeepScan(rootId); return; }
             diagLog("Library: FastScan MERGED. Found " + allBooksFound.length + " books.", "lime");
-            var nb = [];
-            for (var i=0; i<allBooksFound.length; i++) {
+            // A folder's cover.jpg / metadata.opf only belong to a book that has the folder to itself.
+            // Books dropped together into one author folder would otherwise all share one cover.
+            var perFolder = {}, nb = [], i;
+            for (i=0; i<allBooksFound.length; i++) { var pf = allBooksFound[i].parents && allBooksFound[i].parents[0]; if (pf) perFolder[pf] = (perFolder[pf] || 0) + 1; }
+            for (i=0; i<allBooksFound.length; i++) {
                 var f = allBooksFound[i];
                 var parentId = (f.parents && f.parents[0]) || null;
-                nb.push(makeBook(f, coverMap[parentId], opfMap[parentId]));
+                var own = parentId && perFolder[parentId] === 1;
+                nb.push(makeBook(f, own ? coverMap[parentId] : undefined, own ? opfMap[parentId] : undefined));
             }
-            finishScan(nb);
+            finishScan(nb, rootId);
       };
 
       fetchBooks();
@@ -731,12 +740,66 @@ function loadLibrary(force) {
 function makeBook(f, coverId, metaId) {
     var parts = f.name.replace(/\.(epub|pdf)$/i, '').split(' - ');
     var format = f.name.split('.').pop().toLowerCase();
-    return { id: f.id, title: parts[0]||'Untitled', author: parts[1]||'Unknown', format: format, coverId: coverId, metaId: metaId, thumb: (format === 'pdf' && !coverId && f.thumbnailLink) ? f.thumbnailLink : undefined };
+    return { id: f.id, title: parts[0]||'Untitled', author: parts[1]||'Unknown', format: format, coverId: coverId, metaId: metaId, added: f.createdTime || '', thumb: (format === 'pdf' && !coverId && f.thumbnailLink) ? f.thumbnailLink : undefined };
 }
-function finishScan(nb) {
-    nb.sort(function(a,b){ return a.title.localeCompare(b.title); });
-    saveLibrary(nb);
-    document.getElementById('loading').style.display = 'none';
+function finishScan(nb, rootId) {
+    loadTitleIndex(rootId, function(idx) {
+        var fixed = 0;
+        if (idx && idx.b) {
+            for (var i = 0; i < nb.length; i++) {
+                var e = has(idx.b, nb[i].id) ? idx.b[nb[i].id] : null;
+                if (e) { nb[i].title = e[0] || nb[i].title; nb[i].author = e[1] || nb[i].author; fixed++; }
+            }
+            diagLog("Library: " + fixed + " titles corrected from " + INDEX_NAME + ".", "lime");
+        }
+        nb.sort(function(a,b){ return a.title.localeCompare(b.title); });
+        saveLibrary(nb);
+        document.getElementById('loading').style.display = 'none';
+        loadCoverPack(rootId);
+    });
+}
+// Covers made on the PC (pulled from inside the ePubs) for books Drive has no cover.jpg for.
+// Downloaded only when the pack file changes; each cover is stored like any other cached cover.
+function loadCoverPack(rootId) {
+    if (!rootId) return;
+    apiRequest({
+        url: 'https://www.googleapis.com/drive/v3/files?pageSize=1&orderBy=modifiedTime%20desc&fields=files(id,modifiedTime)&q=' + encodeURIComponent("'" + rootId + "' in parents and name = '" + COVERPACK_NAME + "' and trashed = false"),
+        json: true,
+        success: function(r) {
+            var f = r.files && r.files[0];
+            if (!f || lsGet('reader_coverpack') === f.modifiedTime) return;
+            diagLog("Covers: downloading cover pack...");
+            apiRequest({ url: 'https://www.googleapis.com/drive/v3/files/' + f.id + '?alt=media', json: true, timeout: 180000,
+                success: function(j) {
+                    var c = (j && j.c) || {}, n = 0;
+                    for (var id in c) { if (has(c, id)) { coverMem[id] = c[id]; saveLocalCover(id, c[id]); n++; } }
+                    lsSet('reader_coverpack', f.modifiedTime);
+                    diagLog("Covers: " + n + " added from cover pack.", "lime");
+                    var cards = document.querySelectorAll('.book-card');
+                    for (var i = 0; i < cards.length; i++) {
+                        var bid = cards[i].getAttribute('data-id');
+                        if (!cards[i].getAttribute('data-cover-id') && has(c, bid)) finalizeCover(cards[i], c[bid]);
+                    }
+                },
+                error: function() { diagLog("Covers: cover pack download failed (will retry next scan).", "orange"); } });
+        }
+    });
+}
+// Optional corrections file in the library folder: newest reader-index.json wins. Any failure just means no corrections.
+// (Looked up by parent folder: plain name searches can miss a newly added file for a while.)
+function loadTitleIndex(rootId, cb) {
+    if (!rootId) { cb(null); return; }
+    apiRequest({
+        url: 'https://www.googleapis.com/drive/v3/files?orderBy=modifiedTime%20desc&pageSize=1&fields=files(id)&q=' + encodeURIComponent("'" + rootId + "' in parents and name = '" + INDEX_NAME + "' and trashed = false"),
+        json: true,
+        success: function(r) {
+            var f = r.files && r.files[0];
+            if (!f) { cb(null); return; }
+            apiRequest({ url: 'https://www.googleapis.com/drive/v3/files/' + f.id + '?alt=media', json: true,
+                success: function(j) { cb(j); }, error: function() { cb(null); } });
+        },
+        error: function() { cb(null); }
+    });
 }
 
 function startDeepScan(rootId) {
@@ -750,7 +813,7 @@ function startDeepScan(rootId) {
             nb.push(makeBook(files[k], files[k].coverId, files[k].metaId));
         }
         diagLog("Library: Scan Complete. Found " + nb.length + " unique items.", "lime");
-        finishScan(nb);
+        finishScan(nb, rootId);
     });
 }
 
@@ -763,7 +826,7 @@ function recursiveScan(fid, depth, callback) {
   if (foldersScanned % 10 === 0) diagLog("Library: Scanning folder #" + foldersScanned + "...");
 
   apiRequest({
-    url: 'https://www.googleapis.com/drive/v3/files?q=%27' + fid + '%27%20in%20parents%20and%20trashed%3Dfalse&fields=files(id,name,mimeType,thumbnailLink)&pageSize=1000',
+    url: 'https://www.googleapis.com/drive/v3/files?q=%27' + fid + '%27%20in%20parents%20and%20trashed%3Dfalse&fields=files(id,name,mimeType,thumbnailLink,createdTime)&pageSize=1000',
     json: true,
     success: function(data) {
       var items = data.files || [];
@@ -775,7 +838,7 @@ function recursiveScan(fid, depth, callback) {
           else if (nm.indexOf('.epub') !== -1 || nm.indexOf('.pdf') !== -1) books.push(items[i]);
           else if (items[i].mimeType === 'application/vnd.google-apps.folder') folders.push(items[i]);
       }
-      for (var j=0; j<books.length; j++) { books[j].coverId = coverId; books[j].metaId = metaId; }
+      if (books.length === 1) { books[0].coverId = coverId; books[0].metaId = metaId; }   // shared folder: cover/opf belong to no single book
 
       if (folders.length === 0) { callback(books); return; }
 
@@ -950,7 +1013,7 @@ function openBook(id, title, format) {
   diagLog("Reader: Opening '" + title + "'...");
   $('reader-title').textContent = title;
   $('reader-overlay').style.display = 'block';
-  $('reader-progress').textContent = '';
+  $('reader-progress').textContent = ''; $('reader-foot').innerHTML = ''; loadPageEst(id);
   $('toc-btn').style.display = 'none'; $('toc-panel').style.display = 'none'; $('toc-panel').innerHTML = '';
   $('pdf-frame').style.display = 'none';
   $('epub-container').innerHTML = '';
@@ -1477,6 +1540,7 @@ function layout() {
     var mk = $('endmark'), x = 0;
     if (mk) x = mk.getBoundingClientRect().left - c.getBoundingClientRect().left;
     totalPages = Math.max(1, Math.floor((x + 1) / stride) + 1);
+    layoutKey = readerFontSize + 'x' + colW + 'x' + H;
 }
 function setPage(p) {
     curPage = Math.max(0, Math.min(totalPages - 1, p));
@@ -1548,6 +1612,35 @@ function chapterFrac() {
     if (!part) return 0;
     return (part.start + (curPage / totalPages) * part.chars) / chapterChars;
 }
+// Whole-book page estimate. Only the current chapter is ever laid out, so we learn how many pages a
+// byte of chapter file makes at this font/screen size from every chapter part shown so far, and scale
+// that to the whole book. Kept per book (and per layout) so it's ready next time the book is opened.
+var layoutKey = '', pageEst = { k: '', p: 0, b: 0, seen: {} };
+function loadPageEst(id) {
+    pageEst = { k: '', p: 0, b: 0, seen: {} };
+    try { var o = JSON.parse(lsGet('readerPages_' + id) || 'null'); if (o && o.seen) pageEst = o; } catch(e) {}
+}
+function notePages() {
+    if (!layoutKey || !curParts[curPart] || !chapterWeights[curChapter]) return;
+    if (pageEst.k !== layoutKey) pageEst = { k: layoutKey, p: 0, b: 0, seen: {} };
+    var key = curChapter + '.' + curPart;
+    if (pageEst.seen[key]) return;
+    pageEst.seen[key] = 1;
+    pageEst.p += totalPages;
+    pageEst.b += chapterWeights[curChapter] * (curParts[curPart].chars / chapterChars);
+    if (currentBookId) lsSet('readerPages_' + currentBookId, JSON.stringify(pageEst));
+}
+function updateFooter(overall, chPages, chPage) {
+    notePages();
+    var left = chPages - chPage, txt = left > 0 ? left + (left === 1 ? ' page' : ' pages') + ' left in chapter' : 'Last page of chapter';
+    var right = '';
+    if (pageEst.k === layoutKey && pageEst.b >= 15000) {
+        var total = Math.max(1, Math.round(totalWeight * pageEst.p / pageEst.b));
+        var at = Math.max(1, Math.min(total, Math.round(overall * total) + 1));
+        right = 'Page ~' + at + ' of ~' + total;
+    }
+    $('reader-foot').innerHTML = '<span>' + right + '</span>' + txt;
+}
 function updateProgress() {
     if (curChapter < 0) return;
     var f = chapterFrac(), i;
@@ -1560,13 +1653,14 @@ function updateProgress() {
     for (i = 0; i < curChapter; i++) before += chapterWeights[i] || 0;
     var overall = Math.min(1, (before + f * (chapterWeights[curChapter] || 0)) / totalWeight);
 
-    var pg = (curPage + 1) + '/' + totalPages;
+    var pg = (curPage + 1) + '/' + totalPages, est = 0;
     if (curParts.length > 1 && curParts[curPart].chars) {        // big chapter: show an estimate for the whole chapter
-        var est = Math.max(1, Math.round(chapterChars / curParts[curPart].chars * totalPages));
+        est = Math.max(1, Math.round(chapterChars / curParts[curPart].chars * totalPages));
         pg = '~' + Math.min(est, Math.round(f * est) + 1) + '/' + est;
     }
     var pctNow = Math.round(overall * 100);
     $('reader-progress').textContent = label + ' | Pg ' + pg + ' | ' + pctNow + '%';
+    updateFooter(overall, est || totalPages, (est ? Math.min(est, Math.round(f * est) + 1) : curPage + 1));
     if (currentBookId && pctNow !== lastPct) { lastPct = pctNow; lsSet('readerPct_' + currentBookId, String(pctNow)); }
 
     if (currentBookId) {
@@ -1672,16 +1766,24 @@ function getBook(id) {
     if (bookMapSrc !== allBooks) { bookMap = {}; for (var i = 0; i < allBooks.length; i++) bookMap[allBooks[i].id] = allBooks[i]; bookMapSrc = allBooks; }
     return has(bookMap, id) ? bookMap[id] : null;
 }
-var sortCache = { src: null, title: null, author: null };
+var sortCache = { src: null, title: null, author: null, added: null };
 function sortedBooks(by) {
-    if (sortCache.src !== allBooks) { sortCache = { src: allBooks, title: null, author: null }; }
+    if (sortCache.src !== allBooks) { sortCache = { src: allBooks, title: null, author: null, added: null }; }
     if (sortCache[by]) return sortCache[by];
     var w = [], i;
     for (i = 0; i < allBooks.length; i++) {
         var b = allBooks[i];
-        w.push({ b: b, k: (by === 'author' ? b.author + '\u0001' + b.title : b.title + '\u0001' + b.author).toLowerCase() });
+        w.push({ b: b, d: b.added || '', k: (by === 'author' ? b.author + '\u0001' + b.title : b.title + '\u0001' + b.author).toLowerCase() });
     }
-    w.sort(function(x, y) { return x.k < y.k ? -1 : (x.k > y.k ? 1 : 0); });
+    if (by === 'added') {
+        // Newest Drive upload first (ISO timestamps compare as text); undated books last; ties by title.
+        w.sort(function(x, y) {
+            if (x.d !== y.d) { if (!x.d) return 1; if (!y.d) return -1; return x.d > y.d ? -1 : 1; }
+            return x.k < y.k ? -1 : (x.k > y.k ? 1 : 0);
+        });
+    } else {
+        w.sort(function(x, y) { return x.k < y.k ? -1 : (x.k > y.k ? 1 : 0); });
+    }
     var out = [];
     for (i = 0; i < w.length; i++) out.push(w[i].b);
     sortCache[by] = out;
@@ -1800,7 +1902,7 @@ function facets() {
 
 // ── VIEWS ──
 var view = 'library', drill = null, activeLetter = '', sortBy = 'title', moreOpen = {}, discoverState = null, detailId = null;
-try { var sb = lsGet('reader_sort'); if (sb === 'author' || sb === 'title') sortBy = sb; } catch(e) {}
+try { var sb = lsGet('reader_sort'); if (sb === 'author' || sb === 'title' || sb === 'added') sortBy = sb; } catch(e) {}
 
 function isGridView() { return !(view === 'discover' || (view === 'shelves' && !drill)); }
 function updateViewBar() {
@@ -1826,7 +1928,12 @@ function deleteDrillShelf() {
     delete userData.shelves[drill.key]; saveUser();
     closeDrill();
 }
-function setSort(v) { sortBy = v; lsSet('reader_sort', v); if (isGridView()) applyFilters(); }
+function setSort(v) {
+    sortBy = v; lsSet('reader_sort', v);
+    if (isGridView()) applyFilters();
+    // A library cached before dates were tracked has none: rescan in the background to fetch them.
+    if (v === 'added' && allBooks.length && !allBooks[0].added && !allBooks[allBooks.length - 1].added) loadLibrary(true);
+}
 function setLetter(l) { activeLetter = (activeLetter === l) ? '' : l; buildLetterBar(); applyFilters(); }
 function buildLetterBar() {
     var h = '', L = '#ABCDEFGHIJKLMNOPQRSTUVWXYZ';
