@@ -1953,6 +1953,12 @@ function buildGenreSel() {
 }
 function setGenre(v) { genre = v; lsSet('reader_genre', v); if (isGridView()) applyFilters(); }
 
+// Filter + A-Z/sort/genre bars for the current view (also needed when the grid is drawn straight from the saved library)
+function syncBars() {
+    var gridMode = isGridView();
+    $('filter-bar').style.display = gridMode ? 'block' : 'none';
+    $('letter-bar').style.display = (gridMode && view === 'library') ? 'block' : 'none';
+}
 function isGridView() { return !(view === 'discover' || (view === 'shelves' && !drill)); }
 function updateViewBar() {
     var btns = document.getElementsByClassName('view-btn');
@@ -1993,8 +1999,7 @@ function buildLetterBar() {
 function renderView() {
     var grid = $('book-list'), panel = $('panel');
     var gridMode = isGridView();
-    $('filter-bar').style.display = gridMode ? 'block' : 'none';
-    $('letter-bar').style.display = (gridMode && view === 'library') ? 'block' : 'none';
+    syncBars();
     $('drill-bar').style.display = drill ? 'block' : 'none';
     if (drill) {
         $('drill-title').textContent = ({ shelf: 'Shelf', tag: 'Tag', series: 'Series', author: 'Author' }[drill.kind] || '') + ': ' + drill.key;
@@ -2070,7 +2075,7 @@ function applyFilters() {
         }
         f.push(b);
     }
-    buildGenreSel();
+    syncBars(); buildGenreSel();
     renderBooks(f);
 }
 var filterTimer = null;
