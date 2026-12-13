@@ -67,6 +67,7 @@
   #letter-list { float: left; font-size: 0; }
   .letter { display: inline-block; font-size: 11px; color: var(--muted); padding: 6px 7px; cursor: pointer; }
   .letter.active { color: var(--accent); font-weight: bold; }
+  #genre-sel { float: right; margin-right: 8px; max-width: 46%; background: var(--surface); color: var(--text); border: 1px solid var(--border); font-family: inherit; font-size: 11px; padding: 4px; }
   #sort-sel { float: right; background: var(--surface); color: var(--text); border: 1px solid var(--border); font-family: inherit; font-size: 11px; padding: 4px; }
   #drill-bar { display: none; padding: 0.7rem 1.5rem 0; }
   #drill-title { font-family: 'Playfair Display', serif; font-size: 16px; color: var(--accent); margin: 0 1rem; }
@@ -146,7 +147,7 @@ window.onerror = function(msg, url, line) {
   </div>
   <div id="letter-bar">
     <div id="letter-list"></div>
-    <select id="sort-sel" onchange="setSort(this.value)"><option value="title">Sort: Title</option><option value="author">Sort: Author</option><option value="added">Sort: Recently added</option></select>
+    <select id="sort-sel" onchange="setSort(this.value)"><option value="title">Sort: Title</option><option value="author">Sort: Author</option><option value="added">Sort: Recently added</option></select><select id="genre-sel" onchange="setGenre(this.value)"><option value="">All genres</option></select>
   </div>
   <div id="drill-bar">
     <button class="ctrl-btn" onclick="closeDrill()">← Back</button><span id="drill-title"></span>
@@ -751,6 +752,10 @@ function finishScan(nb, rootId) {
                 if (e) { nb[i].title = e[0] || nb[i].title; nb[i].author = e[1] || nb[i].author; fixed++; }
             }
             diagLog("Library: " + fixed + " titles corrected from " + INDEX_NAME + ".", "lime");
+        }
+        if (idx && idx.m) {       // categories, series, year for every book: {id: [tags 'a|b', series, year]}
+            for (var id in idx.m) if (has(idx.m, id)) { var mm = idx.m[id]; metaLite[id] = { t: mm[0] || '', s: mm[1] || '', y: mm[2] || '' }; }
+            saveMetaLite(); facetCache = null;
         }
         nb.sort(function(a,b){ return a.title.localeCompare(b.title); });
         saveLibrary(nb);
@@ -1830,7 +1835,10 @@ function parseOpfMeta(doc) {
     return { tags: tags, series: series, desc: desc, pub: (metaTexts(doc, 'publisher')[0] || '').replace(/^\s+|\s+$/g, ''), year: ym ? ym[1] : '', lang: (metaTexts(doc, 'language')[0] || '').replace(/^\s+|\s+$/g, '') };
 }
 function setMeta(id, m) {
-    metaLite[id] = { t: m.tags.slice(0, 10).join('|'), s: m.series || '', y: m.year || '' };
+    var old = has(metaLite, id) ? metaLite[id] : null, t = [], i;
+    if (old && old.t) { var ot = old.t.split('|'); for (i = 0; i < ot.length; i++) if (GENRES.indexOf(ot[i]) !== -1) t.push(ot[i]); }   // keep categories from the index
+    for (i = 0; i < m.tags.length && t.length < 10; i++) if (t.indexOf(m.tags[i]) === -1) t.push(m.tags[i]);
+    metaLite[id] = { t: t.join('|'), s: m.series || (old && old.s) || '', y: m.year || (old && old.y) || '' };
     idbPut('meta', id, { d: m.desc, p: m.pub, l: m.lang });
     facetCache = null;
 }
@@ -1868,7 +1876,7 @@ function fetchBookInfo() {
                 url: 'https://www.googleapis.com/drive/v3/files/' + b.metaId + '?alt=media',
                 success: function(text) {
                     try { setMeta(b.id, parseOpfMeta(new DOMParser().parseFromString(String(text), 'text/xml'))); }
-                    catch(e) { metaLite[b.id] = { t: '', s: '', y: '' }; }
+                    catch(e) { if (!has(metaLite, b.id)) metaLite[b.id] = { t: '', s: '', y: '' }; }
                     next();
                 },
                 error: function() { next(); }
@@ -1903,6 +1911,31 @@ function facets() {
 // ── VIEWS ──
 var view = 'library', drill = null, activeLetter = '', sortBy = 'title', moreOpen = {}, discoverState = null, detailId = null;
 try { var sb = lsGet('reader_sort'); if (sb === 'author' || sb === 'title' || sb === 'added') sortBy = sb; } catch(e) {}
+
+// ── GENRE FILTER (categories come from reader-index.json) ──
+var GENRES = ['Fiction', 'Non-fiction', '-', 'Magazine', 'Comic & Manga', 'Research doc', 'Manual & How-to', 'Short Stories', '-',
+    'Mystery & Crime', 'Thriller & Suspense', 'Horror', 'Science Fiction', 'Fantasy', 'Classics & Literary', 'Historical Fiction', 'Humour', 'Young Adult', 'Romance', '-',
+    'History', 'Biography & Memoir', 'True Crime', 'Military & War', 'Science & Nature', 'Politics & Society', 'Conspiracy & Fringe', 'Religion & Spirituality',
+    'Philosophy & Psychology', 'Survival & Self-reliance', 'Self-defense & Weapons', 'Health & Body', 'Business & Money', 'Arts & Music', 'Writing & Language', 'Travel', 'Reference'];
+var genre = lsGet('reader_genre') || '', genreSelSrc = null;
+function hasTag(id, t) { var m = has(metaLite, id) ? metaLite[id] : null; return !!m && ('|' + m.t + '|').indexOf('|' + t + '|') !== -1; }
+function buildGenreSel() {
+    var sel = $('genre-sel'); if (!sel || genreSelSrc === allBooks) return;
+    genreSelSrc = allBooks;
+    var counts = {}, i, j;
+    for (i = 0; i < allBooks.length; i++) { var ts = tagsOf(allBooks[i].id); for (j = 0; j < ts.length; j++) counts[ts[j]] = (counts[ts[j]] || 0) + 1; }
+    var h = '<option value="">All genres</option>', dash = false;
+    for (i = 0; i < GENRES.length; i++) {
+        if (GENRES[i] === '-') { dash = true; continue; }
+        if (!counts[GENRES[i]]) continue;
+        if (dash) { h += '<option disabled>──────</option>'; dash = false; }
+        h += '<option value="' + esc(GENRES[i]) + '">' + esc(GENRES[i]) + ' (' + counts[GENRES[i]] + ')</option>';
+    }
+    sel.innerHTML = h;
+    if (genre && !counts[genre]) genre = '';
+    sel.value = genre;
+}
+function setGenre(v) { genre = v; lsSet('reader_genre', v); if (isGridView()) applyFilters(); }
 
 function isGridView() { return !(view === 'discover' || (view === 'shelves' && !drill)); }
 function updateViewBar() {
@@ -2003,6 +2036,7 @@ function applyFilters() {
         if (activeFilter !== 'all' && b.format !== activeFilter) continue;
         if (view === 'favorites' && !drill && !isFav(b.id)) continue;
         if (drill && !matchDrill(b)) continue;
+        if (genre && view === 'library' && !hasTag(b.id, genre)) continue;
         if (activeLetter && view === 'library' && firstLetter(sortBy === 'author' ? b.author : b.title) !== activeLetter) continue;
         if (words.length) {
             var hay = searchHaystack(b), ok = true;
@@ -2011,6 +2045,7 @@ function applyFilters() {
         }
         f.push(b);
     }
+    buildGenreSel();
     renderBooks(f);
 }
 var filterTimer = null;
