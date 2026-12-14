@@ -335,6 +335,22 @@ function idbPutMany(store, map, cb) {
         } catch(e) { end(false); }
     });
 }
+function idbDeletePrefix(store, prefix, cb) {
+    whenIdb(function() {
+        var called = false, end = function() { if (!called) { called = true; cb(); } };
+        if (!idb) { end(); return; }
+        try {
+            var tx = idb.transaction(store, "readwrite"), req = tx.objectStore(store).openCursor();
+            req.onsuccess = function() {
+                var cur = req.result;
+                if (!cur) return;
+                if (typeof cur.key === 'string' && cur.key.indexOf(prefix) === 0) cur['delete']();
+                cur['continue']();
+            };
+            tx.oncomplete = end; tx.onerror = end; tx.onabort = end;
+        } catch(e) { end(); }
+    });
+}
 function idbClear(store, cb) {
     whenIdb(function() {
         if (!idb) { cb(); return; }
@@ -372,7 +388,7 @@ function shrinkCover(dataUrl, cb) {
                 var c = document.createElement('canvas');
                 c.width = COVER_MAX_WIDTH; c.height = Math.round(img.height * COVER_MAX_WIDTH / img.width);
                 c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-                cb(c.toDataURL('image/jpeg', 0.82));
+                cb(c.toDataURL('image/jpeg', 0.7));
             } catch(e) { cb(dataUrl); }
         };
         img.onerror = function() { cb(dataUrl); };
@@ -650,6 +666,7 @@ function unlockApp() {
         diagLog("Library: Loaded " + cached.length + " books from cache.", "lime");
         var age = Date.now() - (parseInt(lsGet(LIBRARY_TS_KEY), 10) || 0);
         if (age > LIBRARY_MAX_AGE) loadLibrary(true);
+        else setTimeout(checkCoverPacks, 2000);   // restore any covers this device has lost
         return;
     }
     document.getElementById('pin-container').style.display = 'none';
@@ -789,8 +806,22 @@ function finishScan(nb, rootId) {
 // (commercial covers replacing plain/placeholder ones). Applied in name order, each downloaded only when it changes.
 // A pack cover also replaces the cached copy of that book's Drive cover.jpg, so plain covers get swapped out.
 var coverOverride = {};   // Drive covers replaced by a pack this session: a late download must not overwrite them
+// On launch from the saved library: check the cover packs too (finds the library folder once if needed).
+function checkCoverPacks() {
+    var rid = lsGet('reader_root_id');
+    if (rid) { loadCoverPack(rid); return; }
+    apiRequest({
+        url: 'https://www.googleapis.com/drive/v3/files?q=name%3D%27' + encodeURIComponent(FOLDER_NAME) + '%27%20and%20mimeType%3D%27application%2Fvnd.google-apps.folder%27%20and%20trashed%3Dfalse&fields=files(id)',
+        json: true,
+        success: function(d) { if (d.files && d.files[0]) loadCoverPack(d.files[0].id); },
+        error: function() {}
+    });
+}
+var coverPackBusy = false;
 function loadCoverPack(rootId) {
-    if (!rootId) return;
+    if (!rootId || coverPackBusy) return;
+    coverPackBusy = true;
+    lsSet('reader_root_id', rootId);
     apiRequest({
         url: 'https://www.googleapis.com/drive/v3/files?pageSize=50&orderBy=name&fields=files(id,name,modifiedTime)&q=' + encodeURIComponent("'" + rootId + "' in parents and name contains 'reader-covers' and trashed = false"),
         json: true,
@@ -804,7 +835,7 @@ function loadCoverPack(rootId) {
             // A pack counts as loaded only once its covers are confirmed saved on this device. The mark holds the file's
             // modifiedTime plus a few of its book ids; if those covers have since gone (storage cleared), it is fetched again.
             var step = function(k) {
-                if (k >= files.length) return;
+                if (k >= files.length) { coverPackBusy = false; return; }
                 var f = files[k], mark = 'reader_coverpack' + (f.name === COVERPACK_NAME ? '' : '_' + f.name);
                 var m = (lsGet(mark) || '').split('|');
                 if (force || m[0] !== f.modifiedTime || !m[1]) { fetchPack(f, mark, k); return; }   // changed, or an old mark that can't be checked
@@ -824,7 +855,7 @@ function loadCoverPack(rootId) {
                         for (id in c) {
                             if (!has(c, id)) continue;
                             coverMem[id] = c[id]; save[id] = c[id]; ids.push(id);
-                            if (coverIdOf[id]) { var dk = 'drive_' + coverIdOf[id]; coverOverride[dk] = 1; coverMem[dk] = c[id]; save[dk] = c[id]; }
+                            if (coverIdOf[id]) coverOverride['drive_' + coverIdOf[id]] = 1;
                         }
                         var cards = document.querySelectorAll('.book-card');
                         for (var q = 0; q < cards.length; q++) {
@@ -841,14 +872,19 @@ function loadCoverPack(rootId) {
                         };
                         idbPutMany("covers", save, function(ok) {
                             if (ok) { saved(true); return; }
-                            // Storage full: drop the offline copies of downloaded books (re-downloaded when opened) and try once more.
-                            idbClear("books", function() { lsSet('reader_book_index', '[]'); idbPutMany("covers", save, saved); });
+                            // Storage full. Pack covers come first: drop the saved copies of Drive cover.jpg files (fetched again
+                            // one by one when shown) and of downloaded books (fetched again when opened), then try once more.
+                            diagLog("Covers: storage full - making room.", "orange");
+                            idbDeletePrefix("covers", "drive_", function() {
+                                idbClear("books", function() { lsSet('reader_book_index', '[]'); idbPutMany("covers", save, saved); });
+                            });
                         });
                     },
-                    error: function() { diagLog("Covers: " + f.name + " download failed (will retry next scan).", "orange"); } });
+                    error: function() { coverPackBusy = false; diagLog("Covers: " + f.name + " download failed (will retry next time).", "orange"); } });
             };
             step(0);
-        }
+        },
+        error: function() { coverPackBusy = false; }
     });
 }
 // Optional corrections file in the library folder: newest reader-index.json wins. Any failure just means no corrections.
@@ -984,11 +1020,16 @@ function loadCardCover(card) {
     var bid = card.getAttribute('data-id');
     var thumb = card.getAttribute('data-thumb');
     var key = cid ? 'drive_' + cid : bid;
-    if (coverMem[key]) { finalizeCover(card, coverMem[key]); return; }
-    getLocalCover(key, function(dataUrl) {
-        if (dataUrl) { coverMem[key] = dataUrl; finalizeCover(card, dataUrl); }
-        else if (cid) enqueueCover(card, cid, key);
-        else if (thumb) finalizeCover(card, thumb.replace(/=s\d+$/, '=s' + COVER_MAX_WIDTH * 2));   // Drive-made PDF thumbnail
+    // A cover saved under the book's own id (from a cover pack, or pulled from the ePub) wins over its Drive cover.jpg.
+    if (coverMem[bid]) { finalizeCover(card, coverMem[bid]); return; }
+    if (cid && coverMem[key]) { finalizeCover(card, coverMem[key]); return; }
+    getLocalCover(bid, function(own) {
+        if (own) { coverMem[bid] = own; finalizeCover(card, own); return; }
+        if (!cid) { if (thumb) finalizeCover(card, thumb.replace(/=s\d+$/, '=s' + COVER_MAX_WIDTH * 2)); return; }   // Drive-made PDF thumbnail
+        getLocalCover(key, function(dataUrl) {
+            if (dataUrl) { coverMem[key] = dataUrl; finalizeCover(card, dataUrl); }
+            else enqueueCover(card, cid, key);
+        });
     });
 }
 function enqueueCover(card, cid, key) { coverQueue.push({ card: card, cid: cid, key: key }); pumpCovers(); }
@@ -1005,7 +1046,7 @@ function pumpCovers() {
                         var fr = new FileReader();
                         fr.onload = function() {
                             shrinkCover(fr.result, function(small) {
-                                if (coverOverride[job.key]) { done(); return; }
+                                if (coverOverride[job.key] || coverMem[job.card.getAttribute('data-id')]) { done(); return; }
                                 coverMem[job.key] = small;
                                 saveLocalCover(job.key, small);
                                 finalizeCover(job.card, small);
