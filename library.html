@@ -321,6 +321,28 @@ function idbPut(store, key, val) {
 function idbDelete(store, key) {
     whenIdb(function() { if (!idb) return; try { idb.transaction(store, "readwrite").objectStore(store).delete(key); } catch(e) {} });
 }
+// Stores many entries in one transaction. cb(true) once all are saved, cb(false) if the browser refused (e.g. storage full).
+function idbPutMany(store, map, cb) {
+    whenIdb(function() {
+        var called = false, end = function(ok) { if (!called) { called = true; cb(ok); } };
+        if (!idb) { end(false); return; }
+        try {
+            var tx = idb.transaction(store, "readwrite"), os = tx.objectStore(store);
+            for (var k in map) if (has(map, k)) os.put(map[k], k);
+            tx.oncomplete = function() { end(true); };
+            tx.onerror = function() { end(false); };
+            tx.onabort = function() { end(false); };
+        } catch(e) { end(false); }
+    });
+}
+function idbClear(store, cb) {
+    whenIdb(function() {
+        if (!idb) { cb(); return; }
+        var called = false, end = function() { if (!called) { called = true; cb(); } };
+        try { var tx = idb.transaction(store, "readwrite"); tx.objectStore(store).clear(); tx.oncomplete = end; tx.onerror = end; tx.onabort = end; }
+        catch(e) { end(); }
+    });
+}
 function saveLocalCover(id, dataUrl) { idbPut("covers", id, dataUrl); }
 function getLocalCover(id, cb) { idbGet("covers", id, cb); }
 
@@ -779,22 +801,31 @@ function loadCoverPack(rootId) {
             var coverIdOf = {};
             for (i = 0; i < allBooks.length; i++) if (allBooks[i].coverId) coverIdOf[allBooks[i].id] = allBooks[i].coverId;
             var force = false;
+            // A pack counts as loaded only once its covers are confirmed saved on this device. The mark holds the file's
+            // modifiedTime plus a few of its book ids; if those covers have since gone (storage cleared), it is fetched again.
             var step = function(k) {
                 if (k >= files.length) return;
                 var f = files[k], mark = 'reader_coverpack' + (f.name === COVERPACK_NAME ? '' : '_' + f.name);
-                if (!force && lsGet(mark) === f.modifiedTime) { step(k + 1); return; }
-                force = true;                                   // a changed pack means later packs must be re-applied on top
+                var m = (lsGet(mark) || '').split('|');
+                if (force || m[0] !== f.modifiedTime || !m[1]) { fetchPack(f, mark, k); return; }   // changed, or an old mark that can't be checked
+                if (m[1] === '-') { step(k + 1); return; }                                             // empty pack
+                var samples = m[1].split(','), left = samples.length, missing = false;
+                for (var s = 0; s < samples.length; s++) getLocalCover(samples[s], function(d) {
+                    if (!d) missing = true;
+                    if (--left === 0) { if (missing) fetchPack(f, mark, k); else step(k + 1); }
+                });
+            };
+            var fetchPack = function(f, mark, k) {
+                force = true;                                   // a re-applied pack means later packs must be re-applied on top
                 diagLog("Covers: downloading " + f.name + "...");
                 apiRequest({ url: 'https://www.googleapis.com/drive/v3/files/' + f.id + '?alt=media', json: true, timeout: 180000,
                     success: function(j) {
-                        var c = (j && j.c) || {}, n = 0, id;
+                        var c = (j && j.c) || {}, save = {}, ids = [], id;
                         for (id in c) {
                             if (!has(c, id)) continue;
-                            coverMem[id] = c[id]; saveLocalCover(id, c[id]); n++;
-                            if (coverIdOf[id]) { coverOverride['drive_' + coverIdOf[id]] = 1; coverMem['drive_' + coverIdOf[id]] = c[id]; saveLocalCover('drive_' + coverIdOf[id], c[id]); }
+                            coverMem[id] = c[id]; save[id] = c[id]; ids.push(id);
+                            if (coverIdOf[id]) { var dk = 'drive_' + coverIdOf[id]; coverOverride[dk] = 1; coverMem[dk] = c[id]; save[dk] = c[id]; }
                         }
-                        lsSet(mark, f.modifiedTime);
-                        diagLog("Covers: " + n + " added from " + f.name + ".", "lime");
                         var cards = document.querySelectorAll('.book-card');
                         for (var q = 0; q < cards.length; q++) {
                             var bid = cards[q].getAttribute('data-id');
@@ -802,7 +833,17 @@ function loadCoverPack(rootId) {
                             var img = cards[q].querySelector('.book-cover img');
                             if (img) img.src = c[bid]; else finalizeCover(cards[q], c[bid]);
                         }
-                        step(k + 1);
+                        var sample = ids.length ? [ids[0], ids[ids.length >> 1], ids[ids.length - 1]].join(',') : '-';
+                        var saved = function(ok) {
+                            if (ok) { lsSet(mark, f.modifiedTime + '|' + sample); diagLog("Covers: " + ids.length + " saved from " + f.name + ".", "lime"); }
+                            else diagLog("Covers: could not store " + f.name + " on this device (storage full?) - will retry next scan.", "orange");
+                            step(k + 1);
+                        };
+                        idbPutMany("covers", save, function(ok) {
+                            if (ok) { saved(true); return; }
+                            // Storage full: drop the offline copies of downloaded books (re-downloaded when opened) and try once more.
+                            idbClear("books", function() { lsSet('reader_book_index', '[]'); idbPutMany("covers", save, saved); });
+                        });
                     },
                     error: function() { diagLog("Covers: " + f.name + " download failed (will retry next scan).", "orange"); } });
             };
@@ -1578,11 +1619,24 @@ function pageOfEl(el) {
 }
 function scheduleReflow() { clearTimeout(reflowTimer); reflowTimer = setTimeout(reflow, 120); }
 function reflow() {
-    if (!bookIsReady || curChapter < 0 || chapterBusy) return;
-    var f = curPage / totalPages;
+    if (!bookIsReady || curChapter < 0) return;
+    if (chapterBusy) { scheduleReflow(); return; }          // a chapter is loading: re-measure once it's in
+    var f = curPage / totalPages, oldKey = layoutKey, oldTotal = totalPages;
     layout();
+    rescalePageEst(oldKey, oldTotal);
     setPage(Math.floor(f * totalPages + 0.0001));
     updateProgress();
+}
+// Text size / screen changed: carry the whole-book page estimate over to the new layout instead of starting again,
+// using how the current chapter's page count changed (or, for a very short chapter, the change in text size).
+function rescalePageEst(oldKey, oldTotal) {
+    if (!oldKey || oldKey === layoutKey || pageEst.k !== oldKey || !pageEst.b) return;
+    var o = oldKey.split('x'), n = layoutKey.split('x'), r = 0;
+    if (oldTotal >= 4) r = totalPages / oldTotal;
+    else if (o[1] === n[1] && o[2] === n[2]) r = (n[0] * n[0]) / (o[0] * o[0]);
+    if (r > 0) pageEst = { k: layoutKey, p: pageEst.p * r, b: pageEst.b, seen: pageEst.seen };
+    else pageEst = { k: layoutKey, p: 0, b: 0, seen: {} };
+    if (currentBookId) lsSet('readerPages_' + currentBookId, JSON.stringify(pageEst));
 }
 window.addEventListener('resize', scheduleReflow);
 
@@ -1701,7 +1755,7 @@ function changeFontSize(d) {
     readerFontSize = n;
     lsSet('reader_font_size', String(n));
     $('epub-container').style.fontSize = n + 'px';
-    reflow();
+    clearTimeout(reflowTimer); reflowTimer = setTimeout(reflow, 60);   // let the new size settle before measuring
 }
 
 function toggleToc() {
@@ -2062,8 +2116,12 @@ function matchDrill(b) {
     return false;
 }
 // Forgiving match: "J.R.R Tolkien" = "j. r. r. tolkien", "Phillip" = "Philip" (dots, spacing, doubled letters ignored)
+var ACCENT_FROM = 'àáâãäåāèéêëēìíîïòóôõöøōùúûüūñçýÿšžčćłß', ACCENT_TO = 'aaaaaaaeeeeeiiiiooooooouuuuuncyyszccls';
+function foldAccents(s) {
+    return s.replace(/[À-ſ]/g, function(ch) { var i = ACCENT_FROM.indexOf(ch.toLowerCase()); return i === -1 ? ch : ACCENT_TO.charAt(i); });
+}
 function searchNorm(s) {
-    return ' ' + s.toLowerCase().replace(/[.'\u2019_,:;!?()\[\]"-]/g, ' ').replace(/\s+/g, ' ')
+    return ' ' + foldAccents(s.toLowerCase()).replace(/[.'\u2019_,:;!?()\[\]"-]/g, ' ').replace(/\s+/g, ' ')
         .replace(/\b([a-z]) (?=[a-z]\b)/g, '$1').replace(/([a-z])\1+/g, '$1') + ' ';
 }
 var hayCache = {}, hayCacheSrc = null;
