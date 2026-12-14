@@ -763,30 +763,50 @@ function finishScan(nb, rootId) {
         loadCoverPack(rootId);
     });
 }
-// Covers made on the PC (pulled from inside the ePubs) for books Drive has no cover.jpg for.
-// Downloaded only when the pack file changes; each cover is stored like any other cached cover.
+// Cover packs made on the PC: reader-covers.json (covers pulled from inside ePubs) and reader-covers-2.json, -3...
+// (commercial covers replacing plain/placeholder ones). Applied in name order, each downloaded only when it changes.
+// A pack cover also replaces the cached copy of that book's Drive cover.jpg, so plain covers get swapped out.
+var coverOverride = {};   // Drive covers replaced by a pack this session: a late download must not overwrite them
 function loadCoverPack(rootId) {
     if (!rootId) return;
     apiRequest({
-        url: 'https://www.googleapis.com/drive/v3/files?pageSize=1&orderBy=modifiedTime%20desc&fields=files(id,modifiedTime)&q=' + encodeURIComponent("'" + rootId + "' in parents and name = '" + COVERPACK_NAME + "' and trashed = false"),
+        url: 'https://www.googleapis.com/drive/v3/files?pageSize=50&orderBy=name&fields=files(id,name,modifiedTime)&q=' + encodeURIComponent("'" + rootId + "' in parents and name contains 'reader-covers' and trashed = false"),
         json: true,
         success: function(r) {
-            var f = r.files && r.files[0];
-            if (!f || lsGet('reader_coverpack') === f.modifiedTime) return;
-            diagLog("Covers: downloading cover pack...");
-            apiRequest({ url: 'https://www.googleapis.com/drive/v3/files/' + f.id + '?alt=media', json: true, timeout: 180000,
-                success: function(j) {
-                    var c = (j && j.c) || {}, n = 0;
-                    for (var id in c) { if (has(c, id)) { coverMem[id] = c[id]; saveLocalCover(id, c[id]); n++; } }
-                    lsSet('reader_coverpack', f.modifiedTime);
-                    diagLog("Covers: " + n + " added from cover pack.", "lime");
-                    var cards = document.querySelectorAll('.book-card');
-                    for (var i = 0; i < cards.length; i++) {
-                        var bid = cards[i].getAttribute('data-id');
-                        if (!cards[i].getAttribute('data-cover-id') && has(c, bid)) finalizeCover(cards[i], c[bid]);
-                    }
-                },
-                error: function() { diagLog("Covers: cover pack download failed (will retry next scan).", "orange"); } });
+            var files = [], i;
+            for (i = 0; i < (r.files || []).length; i++) if (/^reader-covers(-\d+)?\.json$/.test(r.files[i].name)) files.push(r.files[i]);
+            files.sort(function(a, b) { return a.name.length - b.name.length || (a.name < b.name ? -1 : 1); });
+            var coverIdOf = {};
+            for (i = 0; i < allBooks.length; i++) if (allBooks[i].coverId) coverIdOf[allBooks[i].id] = allBooks[i].coverId;
+            var force = false;
+            var step = function(k) {
+                if (k >= files.length) return;
+                var f = files[k], mark = 'reader_coverpack' + (f.name === COVERPACK_NAME ? '' : '_' + f.name);
+                if (!force && lsGet(mark) === f.modifiedTime) { step(k + 1); return; }
+                force = true;                                   // a changed pack means later packs must be re-applied on top
+                diagLog("Covers: downloading " + f.name + "...");
+                apiRequest({ url: 'https://www.googleapis.com/drive/v3/files/' + f.id + '?alt=media', json: true, timeout: 180000,
+                    success: function(j) {
+                        var c = (j && j.c) || {}, n = 0, id;
+                        for (id in c) {
+                            if (!has(c, id)) continue;
+                            coverMem[id] = c[id]; saveLocalCover(id, c[id]); n++;
+                            if (coverIdOf[id]) { coverOverride['drive_' + coverIdOf[id]] = 1; coverMem['drive_' + coverIdOf[id]] = c[id]; saveLocalCover('drive_' + coverIdOf[id], c[id]); }
+                        }
+                        lsSet(mark, f.modifiedTime);
+                        diagLog("Covers: " + n + " added from " + f.name + ".", "lime");
+                        var cards = document.querySelectorAll('.book-card');
+                        for (var q = 0; q < cards.length; q++) {
+                            var bid = cards[q].getAttribute('data-id');
+                            if (!has(c, bid)) continue;
+                            var img = cards[q].querySelector('.book-cover img');
+                            if (img) img.src = c[bid]; else finalizeCover(cards[q], c[bid]);
+                        }
+                        step(k + 1);
+                    },
+                    error: function() { diagLog("Covers: " + f.name + " download failed (will retry next scan).", "orange"); } });
+            };
+            step(0);
         }
     });
 }
@@ -944,6 +964,7 @@ function pumpCovers() {
                         var fr = new FileReader();
                         fr.onload = function() {
                             shrinkCover(fr.result, function(small) {
+                                if (coverOverride[job.key]) { done(); return; }
                                 coverMem[job.key] = small;
                                 saveLocalCover(job.key, small);
                                 finalizeCover(job.card, small);
