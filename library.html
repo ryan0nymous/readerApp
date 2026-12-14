@@ -96,7 +96,13 @@
   .detail-head { overflow: hidden; }
   #loading { display: none; text-align: center; padding: 4rem; }
   .spinner { display: inline-block; width: 30px; height: 30px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; -webkit-animation: spin 0.8s linear infinite; animation: spin 0.8s linear infinite; }
+  @-webkit-keyframes spin { to { -webkit-transform: rotate(360deg); } }
   @keyframes spin { to { transform: rotate(360deg); } }
+  .tool-btn { float: right; margin-left: 6px; height: 30px; padding: 0 10px; background: var(--surface); color: var(--text); border: 1px solid #3d372d; border-radius: 4px; font-family: inherit; font-size: 11px; line-height: 28px; cursor: pointer; -webkit-appearance: none; }
+  .tool-btn:active { border-color: var(--accent); color: var(--accent); }
+  .tool-btn svg { display: inline-block; width: 14px; height: 14px; margin-right: 6px; vertical-align: -3px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .tool-btn.busy { color: var(--accent); border-color: var(--accent); }
+  .tool-btn.busy svg { -webkit-animation: spin 1s linear infinite; animation: spin 1s linear infinite; }
 </style>
 <script>
 window.onerror = function(msg, url, line) {
@@ -141,9 +147,9 @@ window.onerror = function(msg, url, line) {
     <button class="filter-btn active" onclick="setFilter('all', this)">All</button>
     <button class="filter-btn" onclick="setFilter('epub', this)">ePub</button>
     <button class="filter-btn" onclick="setFilter('pdf', this)">PDF</button>
-    <button class="ctrl-btn" style="float:right; border:none; opacity:0.6; margin-left: 5px;" onclick="loadLibrary(true)">⟲</button>
-    <button class="ctrl-btn" style="float:right; border:none; opacity:0.6;" onclick="toggleTools()">⚙</button>
-    <span style="color:var(--muted); font-size:10px; float:right; margin-right: 1.5rem; margin-top:5px;" id="book-count"></span>
+    <button class="tool-btn" id="refresh-btn" onclick="loadLibrary(true)"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>Refresh</button>
+    <button class="tool-btn" onclick="toggleTools()"><svg viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>Settings</button>
+    <span style="color:var(--muted); font-size:10px; float:right; margin-right: 1rem; line-height:30px;" id="book-count"></span>
   </div>
   <div id="letter-bar">
     <div id="letter-list"></div>
@@ -269,7 +275,6 @@ var LIBRARY_TS_KEY = 'reader_library_v2_t';
 try { localStorage.removeItem('reader_library_cache'); localStorage.removeItem('reader_library_cache_t'); } catch(e) {}
 var INDEX_NAME = 'reader-index.json';
 var COVERPACK_NAME = 'reader-covers.json';       // {c: {bookId: dataUrl}} for books without a cover.jpg of their own            // {b: {fileId: [title, author]}}, built from Calibre data
-var LIBRARY_MAX_AGE = 6 * 3600 * 1000;   // background-refresh the library list after 6h
 var BOOK_CACHE_MAX = 3;                  // downloaded books kept offline
 var BOOK_CACHE_MAX_BYTES = 30 * 1024 * 1024;
 var COVER_MAX_WIDTH = Math.min(300, Math.round(150 * (window.devicePixelRatio || 1)));   // cards are 150px wide
@@ -643,10 +648,31 @@ function readLibraryCache() {
     try { var a = JSON.parse(c); return (a && a.length) ? a : null; } catch(e) { return null; }
 }
 function saveLibrary(nb) {
-    allBooks = nb;
-    lsSet(LIBRARY_CACHE_KEY, JSON.stringify(nb));
+    var json = JSON.stringify(nb);
+    setRefreshBusy(false);
     lsSet(LIBRARY_TS_KEY, String(Date.now()));
+    if (allBooks.length === nb.length && librarySig(allBooks) === librarySig(nb)) {
+        // Nothing new: leave the grid as it is, just take Drive's fresh PDF thumbnail links (they expire).
+        for (var i = 0; i < nb.length; i++) allBooks[i].thumb = nb[i].thumb;
+        lsSet(LIBRARY_CACHE_KEY, json);
+        diagLog("Library: no changes on Drive.", "lime");
+        return;
+    }
+    allBooks = nb;
+    lsSet(LIBRARY_CACHE_KEY, json);
     applyFilters();
+}
+function librarySig(list) {
+    var a = [];
+    for (var i = 0; i < list.length; i++) { var b = list[i]; a.push(b.id + '\u0001' + b.title + '\u0001' + b.author + '\u0001' + (b.coverId || '') + '\u0001' + (b.metaId || '') + '\u0001' + (b.added || '')); }
+    return a.join('\u0002');
+}
+var refreshSafety = null;
+function setRefreshBusy(on) {
+    var b = document.getElementById('refresh-btn');
+    if (b) b.className = on ? 'tool-btn busy' : 'tool-btn';
+    clearTimeout(refreshSafety);
+    if (on) refreshSafety = setTimeout(function() { setRefreshBusy(false); }, 180000);
 }
 
 function unlockApp() {
@@ -664,9 +690,7 @@ function unlockApp() {
         allBooks = cached;
         applyFilters();
         diagLog("Library: Loaded " + cached.length + " books from cache.", "lime");
-        var age = Date.now() - (parseInt(lsGet(LIBRARY_TS_KEY), 10) || 0);
-        if (age > LIBRARY_MAX_AGE) loadLibrary(true);
-        else setTimeout(checkCoverPacks, 2000);   // restore any covers this device has lost
+        setTimeout(function() { loadLibrary(true); }, 1000);   // then re-read Drive in the background for new books and covers
         return;
     }
     document.getElementById('pin-container').style.display = 'none';
@@ -687,6 +711,7 @@ function loadLibrary(force) {
   if (cached) { allBooks = cached; applyFilters(); diagLog("Library: Loaded " + cached.length + " books from cache.", "lime"); return; }
 
   if (!allBooks.length) loading.style.display = 'block';
+  setRefreshBusy(true);
   diagLog("Library: Searching for folder '" + FOLDER_NAME + "'...");
 
   apiRequest({
@@ -695,7 +720,7 @@ function loadLibrary(force) {
     success: function(data) {
       if (!data.files || !data.files[0]) {
           diagLog("Library Error: FOLDER '" + FOLDER_NAME + "' NOT FOUND. Check sharing.", "orange");
-          loading.style.display='none'; return;
+          loading.style.display='none'; setRefreshBusy(false); return;
       }
       diagLog("Library: Root found. Checking for FastScan...");
       var rootId = data.files[0].id;
@@ -773,7 +798,7 @@ function loadLibrary(force) {
 
       fetchBooks();
     },
-    error: function() { diagLog("Drive API Error", "red"); loading.style.display='none'; }
+    error: function() { diagLog("Drive API Error", "red"); loading.style.display='none'; setRefreshBusy(false); }
   });
 }
 
@@ -806,17 +831,6 @@ function finishScan(nb, rootId) {
 // (commercial covers replacing plain/placeholder ones). Applied in name order, each downloaded only when it changes.
 // A pack cover also replaces the cached copy of that book's Drive cover.jpg, so plain covers get swapped out.
 var coverOverride = {};   // Drive covers replaced by a pack this session: a late download must not overwrite them
-// On launch from the saved library: check the cover packs too (finds the library folder once if needed).
-function checkCoverPacks() {
-    var rid = lsGet('reader_root_id');
-    if (rid) { loadCoverPack(rid); return; }
-    apiRequest({
-        url: 'https://www.googleapis.com/drive/v3/files?q=name%3D%27' + encodeURIComponent(FOLDER_NAME) + '%27%20and%20mimeType%3D%27application%2Fvnd.google-apps.folder%27%20and%20trashed%3Dfalse&fields=files(id)',
-        json: true,
-        success: function(d) { if (d.files && d.files[0]) loadCoverPack(d.files[0].id); },
-        error: function() {}
-    });
-}
 var coverPackBusy = false;
 function loadCoverPack(rootId) {
     if (!rootId || coverPackBusy) return;
